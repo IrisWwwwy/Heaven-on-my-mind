@@ -149,7 +149,26 @@ header{max-width:none;min-height:79px;padding-block:16px;background:color-mix(in
   .reflection{padding:12px 13px}
 }
 
-</style></head><body><header><button class="brand" onclick="go('library')">Heaven on my mind</button><nav class="nav"><button data-page="library" onclick="go('library')">馆藏</button><button data-page="calendar" onclick="go('calendar')">日历</button><button data-page="report" onclick="go('report')">年度报告</button><button class="primary" onclick="formPage()">＋ 记录</button><select id="theme-picker" class="theme-picker" aria-label="页面主题" onchange="changeTheme(this.value)"><option value="orchard">果园</option><option value="coffee">咖啡馆</option></select></nav></header><main class="wrap" id="app"></main><button class="mobileadd primary" id="mobileadd" onclick="formPage()">＋ 记录</button><div id="toast" class="toast hide" role="status"></div><input type="file" id="backup" accept="application/json,.json" hidden onchange="restore(event)"><input type="file" id="excel-import" accept=".xlsx" hidden onchange="importWorkbook(event)"><script>
+
+.cloud-locked > :is(header,#app,#mobileadd){display:none}
+#cloud-gate{max-width:28rem;margin:12vh auto 0;padding:1.5rem}
+#cloud-gate form:not([hidden]){display:grid;gap:1rem}
+#cloud-gate label{display:grid;gap:.35rem}
+#cloud-gate input{width:100%;padding:.7rem;box-sizing:border-box}
+</style></head><body class="cloud-locked">
+<section id="cloud-gate">
+<h1>Heaven on my mind</h1>
+<p id="cloud-message" role="status">正在连接云端档案…</p>
+<form id="cloud-form" hidden>
+<label>邮箱<input name="email" type="email" autocomplete="username" required></label>
+<label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+<button class="primary" type="submit">登录</button>
+</form>
+<button id="cloud-retry" onclick="location.reload()" hidden>重新连接</button>
+<button id="cloud-exit" onclick="logoutArchive()" hidden>退出登录</button>
+<noscript>请开启 JavaScript 后重新打开此页。</noscript>
+</section><header><button class="brand" onclick="go('library')">Heaven on my mind</button><nav class="nav"><button data-page="library" onclick="go('library')">馆藏</button><button data-page="calendar" onclick="go('calendar')">日历</button><button data-page="report" onclick="go('report')">年度报告</button><button class="primary" onclick="formPage()">＋ 记录</button><select id="theme-picker" class="theme-picker" aria-label="页面主题" onchange="changeTheme(this.value)"><option value="orchard">果园</option><option value="coffee">咖啡馆</option></select></nav></header><main class="wrap" id="app"></main><button class="mobileadd primary" id="mobileadd" onclick="formPage()">＋ 记录</button><div id="toast" class="toast hide" role="status"></div><input type="file" id="backup" accept="application/json,.json" hidden onchange="restore(event)"><input type="file" id="excel-import" accept=".xlsx" hidden onchange="importWorkbook(event)"><script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
 "use strict";
 const THEMES=["orchard","coffee"];
 const excelReader=(()=>{const maxBytes = 64 * 1024 * 1024;
@@ -274,10 +293,9 @@ function sheetRows(sheet) {
   });
 }
 return {readSheet,sheetRows};})();
-const STORE='heaven_archive_index_v1';
 const $=selector=>document.querySelector(selector);
 const app=$('#app');
-const THEME_STORE='heaven_archive_index_theme';
+const THEME_STORE='heaven_theme';
 function changeTheme(key){
   const name=THEMES.includes(key)?key:THEMES[0];
   document.documentElement.dataset.theme=name;
@@ -345,10 +363,6 @@ function mergeRecords(base,incoming,{replace=false}={}){
   return result;
 }
 let data=[];
-try{
-  const saved=JSON.parse(localStorage.getItem(STORE)||'null');
-  if(Array.isArray(saved))data=saved.map(normalizeRecord);
-}catch{}
 let page='library',filter='全部',q='',year=new Date().getFullYear(),month=new Date().getMonth()+1,mode='year',detailId=null,returnPage='library';
 const completed=()=>data.filter(r=>r.status==='已阅');
 const sort=records=>[...records].sort((a,b)=>(b.date||'').localeCompare(a.date||'')||b.id-a.id);
@@ -390,6 +404,7 @@ function recordList(records,colored=false){
   return `<ul class="record-list">${records.map(r=>`<li><button class="record-row ${colored?typeClass(r.type)+' tinted':''}" type="button" onclick="detail(${Number(r.id)})"><span>${esc(r.title)}</span>${dateBadge(r.date||r.wishDate,numbers.get(r.id),r.status==='待阅'?'日期未记':'')}</button></li>`).join('')}</ul>`;
 }
 function go(next){
+  if(page==='form'&&busy)return;
   if(next==='wish'&&page!=='wish'){wishFilter='全部';wishPicking=false;wishSelected.clear();}
   page=next;
   if(next==='library'){filter='全部';q='';}
@@ -402,7 +417,7 @@ function render(){
   ({library,wish,calendar,report,detail:()=>detail(detailId,true)}[page]||library)();
 }
 function foot(){
-  return `<div class="foot"><button onclick="backup()">导出备份</button><button onclick="$('#backup').click()">导入备份</button><button onclick="$('#excel-import').click()">从 Excel 批量导入</button></div>`;
+  return `<div class="foot"><button onclick="backup()">导出备份</button><button onclick="$('#backup').click()">导入备份</button><button onclick="$('#excel-import').click()">从 Excel 批量导入</button><button onclick="refreshArchive(true)">同步最新档案</button><button onclick="logoutArchive()">退出登录</button></div>`;
 }
 function library(){
   app.innerHTML=`<div class="reading"><div class="heading"><h1>馆藏</h1><button class="quiet" onclick="go('wish')">待阅清单 ↗</button></div>
@@ -430,10 +445,10 @@ function selectWish(id,checked){
   action.disabled=!wishSelected.size;
   action.textContent=wishSelected.size?'删除所选（'+wishSelected.size+'）':'删除所选';
 }
-function deleteWishes(){
+async function deleteWishes(){
   const selected=data.filter(r=>r.status==='待阅'&&wishSelected.has(r.id));
   if(!selected.length||!confirm('删除选中的 '+selected.length+' 条待阅？'))return;
-  if(persist(data.filter(r=>r.status!=='待阅'||!wishSelected.has(r.id)))){
+  if(await persist(data.filter(r=>r.status!=='待阅'||!wishSelected.has(r.id)))){
     wishPicking=false;wishSelected.clear();wish();toast('已删除 '+selected.length+' 条待阅');
   }
 }
@@ -475,10 +490,6 @@ function reflectionMarkup(r,number){
     ${r.note?`<div class="note">${esc(r.note)}</div>`:'<p class="subtle no-note">暂无感想</p>'}
     ${context.length?`<div class="entry-context">${context.map(([value,label])=>`<div>${label}　${esc(value)}</div>`).join('')}</div>`:''}</section>`;
 }
-function persist(next){
-  try{localStorage.setItem(STORE,JSON.stringify(next));data=next;return true;}
-  catch{alert('浏览器未能保存这次修改。请检查本地存储权限。');return false;}
-}
 let toastTimer;
 function toast(message){
   const e=$('#toast');
@@ -497,7 +508,7 @@ async function restore(event){
     const {records}=JSON.parse(await file.text());
     if(!Array.isArray(records)||records.some(r=>!r||typeof r.title!=='string'||!cats.includes(currentType(r))))throw Error();
     const next=mergeRecords(data,records);
-    if(persist(next)){go('library');toast('备份已合并');}
+    if(await persist(next)){go('library');toast('备份已合并');}
   }catch{alert('无法读取有效的 HOMM 备份文件。');}
 }
 function excelDate(value,epoch=false){
@@ -523,7 +534,7 @@ async function importWorkbook(event){
     });
     if(!parsed.length)throw Error('工作簿没有可导入的记录。');
     const size=data.length,next=mergeRecords(data,parsed,{replace:true});
-    if(persist(next)){go('library');toast('已导入 '+parsed.length+' 条，新增 '+(next.length-size)+' 条');}
+    if(await persist(next)){go('library');toast('已导入 '+parsed.length+' 条，新增 '+(next.length-size)+' 条');}
   }catch(error){alert('导入失败：'+error.message);}
 }
 
@@ -627,6 +638,7 @@ function typePicker(){
   return `<div class="field"><label for="f_type">类型</label><select id="f_type" name="type">${cats.map(c=>`<option ${c===draft.type?'selected':''}>${c}</option>`).join('')}</select></div>`;
 }
 function formPage(id=null,copy=null,status='已阅',editor='record'){
+  if(busy||!ready){toast('同步进行中，请稍后再试。');return;}
   const existing=data.find(r=>r.id===id),base=data.find(r=>r.id===copy);
   formReturn=page==='form'?'library':page;
   formMode=editor;
@@ -663,9 +675,10 @@ function renderForm(){
     ${reflection&&draft.id?'<button type="button" class="danger" onclick="deleteRecord()">删除这条感想</button>':''}</div>
     </form></div>`;
 }
-function cancelForm(){page=formReturn;render();}
-function saveForm(event){
+function cancelForm(){if(busy)return;page=formReturn;render();refreshArchive();}
+async function saveForm(event){
   event.preventDefault();
+  if(busy)return;
   Object.assign(draft,Object.fromEntries(new FormData($('#recordform'))));
   const id=draft.id||data.reduce((max,r)=>Math.max(max,r.id),0)+1;
   const record=normalizeRecord({...draft,title:draft.title.trim(),id});
@@ -685,21 +698,158 @@ function saveForm(event){
     next.push(record);
   }
 
-  if(persist(next)){
+  if(await persist(next)){
     $('#mobileadd').classList.remove('hide');
     if(formReturn!=='detail')returnPage=formReturn;
     page='detail';detail(id);toast('已保存');
   }
 }
-function deleteRecord(){
+async function deleteRecord(){
   if(!confirm('删除这条感想？同一作品的其他感想会保留。'))return;
   const remaining=reflections(draft).find(r=>r.id!==draft.id);
-  if(persist(data.filter(r=>r.id!==draft.id))){
+  if(await persist(data.filter(r=>r.id!==draft.id))){
     if(remaining){page='detail';detail(remaining.id);}
     else go('library');
     toast('已删除');
   }
 }
 
-restoreTheme();render();
+const cloud=window.supabase?.createClient(
+  'https://dpyzrrkaqewfnvdswyfb.supabase.co',
+  'sb_publishable_OH3FpARyA15K4sgrv_D8Gw_ZZ2Atda8',
+  {auth:{storageKey:'homm-cloud-session'}}
+);
+let session=null,revision=0,busy=false,ready=false;
+const gate=$('#cloud-gate');
+const cloudForm=$('#cloud-form');
+const cloudMessage=$('#cloud-message');
+
+function showGate(message,mode){
+  document.body.classList.add('cloud-locked');
+  gate.hidden=false;
+  cloudForm.hidden=mode!=='login';
+  $('#cloud-retry').hidden=mode!=='retry';
+  $('#cloud-exit').hidden=!session;
+  cloudMessage.textContent=message;
+}
+async function readArchive(){
+  const {data:snapshot,error}=await cloud.rpc('homm_read');
+  if(error)throw error;
+  const changed=!ready||revision!==snapshot.revision;
+  data=snapshot.records.map(normalizeRecord);
+  revision=snapshot.revision;
+  ready=true;
+  if(changed)render();
+}
+async function connectArchive(){
+  if(busy)return;
+  busy=true;
+  showGate('正在读取云端档案…','loading');
+  try{
+    if(!cloud)throw Error('登录组件未加载');
+    const {data:auth,error}=await cloud.auth.getSession();
+    if(error)throw error;
+    session=auth.session;
+    if(!session){
+      showGate('登录后可在手机和电脑之间同步档案。','login');
+      return;
+    }
+    await readArchive();
+    gate.hidden=true;
+    document.body.classList.remove('cloud-locked');
+  }catch(error){
+    const message=error.code==='PGRST202'
+      ? '云端档案尚未初始化，请先在 Supabase 运行 setup.sql。'
+      : '暂时无法连接云端档案。请检查网络后重试。';
+    showGate(message,'retry');
+  }finally{busy=false;}
+}
+cloudForm.addEventListener('submit',async event=>{
+  event.preventDefault();
+  if(busy||!cloud)return;
+  busy=true;
+  const button=cloudForm.querySelector('button');
+  button.disabled=true;
+  cloudMessage.textContent='正在登录…';
+  try{
+    const credentials=new FormData(cloudForm);
+    const {error}=await cloud.auth.signInWithPassword({
+      email:String(credentials.get('email')).trim(),
+      password:String(credentials.get('password'))
+    });
+    if(error)throw error;
+    cloudForm.reset();
+  }catch(error){
+    cloudMessage.textContent=error.code==='invalid_credentials'
+      ? '邮箱或密码不正确，请检查后重试。'
+      : '登录失败，请检查账号是否已确认以及网络是否可用。';
+    return;
+  }finally{
+    busy=false;
+    button.disabled=false;
+  }
+  await connectArchive();
+});
+async function logoutArchive(){
+  if(busy||!cloud)return;
+  busy=true;
+  try{
+    const {error}=await cloud.auth.signOut({scope:'local'});
+    if(error)throw error;
+    session=null;
+    ready=false;
+    revision=0;
+    data=[];
+    draft=null;
+    wishSelected.clear();
+    page='library';
+    app.replaceChildren();
+    showGate('已退出登录。','login');
+  }catch{toast('退出失败，请重试。');}
+  finally{busy=false;}
+}
+async function refreshArchive(manual=false){
+  if(!ready||busy||page==='form'||document.hidden)return;
+  busy=true;
+  try{
+    await readArchive();
+    if(manual)toast('已同步最新档案');
+  }catch{toast('暂时无法同步，当前显示上次读取的档案。');}
+  finally{busy=false;}
+}
+window.addEventListener('focus',()=>refreshArchive());
+document.addEventListener('visibilitychange',()=>refreshArchive());
+
+async function persist(next){
+  if(!ready||busy){toast('同步进行中，请稍后再试。');return false;}
+  const prior=new Map(data.map(record=>[record.id,JSON.stringify(record)]));
+  const nextIds=new Set(next.map(record=>record.id));
+  const changed=next.filter(record=>prior.get(record.id)!==JSON.stringify(record));
+  const deleted=[...prior.keys()].filter(id=>!nextIds.has(id));
+  if(!changed.length&&!deleted.length)return true;
+  busy=true;
+  try{
+    const {data:newRevision,error}=await cloud.rpc('homm_save',{
+      expected_revision:revision,changed_records:changed,deleted_ids:deleted
+    });
+    if(error)throw error;
+    revision=newRevision;
+    data=next;
+    return true;
+  }catch(error){
+    if(error.code==='PT409'){
+      if(page==='form'){
+        alert('另一台设备已更新档案。本页输入仍在，请先复制需要保留的文字，再取消编辑、同步最新档案并重新编辑。');
+      }else{
+        try{await readArchive();toast('档案已更新，请核对后重试。');}
+        catch{toast('档案有更新，请先同步最新档案。');}
+      }
+    }else{
+      toast('未能确认保存，请检查网络后重试。');
+    }
+    return false;
+  }finally{busy=false;}
+}
+
+restoreTheme();connectArchive();
 </script></body></html>
