@@ -507,8 +507,8 @@ async function restore(event){
   try{
     const {records}=JSON.parse(await file.text());
     if(!Array.isArray(records)||records.some(r=>!r||typeof r.title!=='string'||!cats.includes(currentType(r))))throw Error();
-    const next=mergeRecords(data,records);
-    if(await persist(next)){go('library');toast('备份已合并');}
+    const added=await mergeImport(records);
+    if(added!==null){go('library');toast('备份已合并，新增 '+added+' 条');}
   }catch{alert('无法读取有效的 HOMM 备份文件。');}
 }
 function excelDate(value,epoch=false){
@@ -533,8 +533,8 @@ async function importWorkbook(event){
       return {title:String(values[titleIndex]).trim(),type,date,status:'已阅',note:String(o.评论??o.感想??''),link:o.作品来源||o.链接||''};
     });
     if(!parsed.length)throw Error('工作簿没有可导入的记录。');
-    const size=data.length,next=mergeRecords(data,parsed,{replace:true});
-    if(await persist(next)){go('library');toast('已导入 '+parsed.length+' 条，新增 '+(next.length-size)+' 条');}
+    const added=await mergeImport(parsed,{replace:true});
+    if(added!==null){go('library');toast('已导入 '+parsed.length+' 条，新增 '+added+' 条');}
   }catch(error){alert('导入失败：'+error.message);}
 }
 
@@ -720,6 +720,7 @@ const cloud=window.supabase?.createClient(
   {auth:{storageKey:'homm-cloud-session'}}
 );
 let session=null,revision=0,busy=false,ready=false;
+let activeRefresh=null;
 const gate=$('#cloud-gate');
 const cloudForm=$('#cloud-form');
 const cloudMessage=$('#cloud-message');
@@ -733,7 +734,13 @@ function showGate(message,mode){
   cloudMessage.textContent=message;
 }
 async function readArchive(){
-  const {data:snapshot,error}=await cloud.rpc('homm_read');
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),15000);
+  let response;
+  try{
+    response=await cloud.rpc('homm_read').abortSignal(controller.signal);
+  }finally{clearTimeout(timeout);}
+  const {data:snapshot,error}=response;
   if(error)throw error;
   const changed=!ready||revision!==snapshot.revision;
   data=snapshot.records.map(normalizeRecord);
@@ -746,7 +753,10 @@ async function connectArchive(){
   busy=true;
   showGate('正在读取云端档案…','loading');
   try{
-    if(!cloud)throw Error('登录组件未加载');
+    if(!cloud){
+      showGate('登录组件未能加载。请检查当前网络能否访问 cdn.jsdelivr.net，再重试。','retry');
+      return;
+    }
     const {data:auth,error}=await cloud.auth.getSession();
     if(error)throw error;
     session=auth.session;
@@ -808,14 +818,38 @@ async function logoutArchive(){
   }catch{toast('退出失败，请重试。');}
   finally{busy=false;}
 }
-async function refreshArchive(manual=false){
+function refreshArchive(manual=false){
+  if(activeRefresh)return activeRefresh;
   if(!ready||busy||page==='form'||document.hidden)return;
   busy=true;
+  activeRefresh=runRefresh(manual);
+  return activeRefresh;
+}
+async function runRefresh(manual){
   try{
     await readArchive();
     if(manual)toast('已同步最新档案');
-  }catch{toast('暂时无法同步，当前显示上次读取的档案。');}
-  finally{busy=false;}
+    return true;
+  }catch{
+    toast('暂时无法同步，当前显示上次读取的档案。');
+    return false;
+  }finally{
+    busy=false;
+    activeRefresh=null;
+  }
+}
+async function mergeImport(records,options){
+  const pending=activeRefresh;
+  if(pending){
+    toast('正在读取云端档案，随后继续导入…');
+    if(!await pending){
+      toast('无法读取云端档案，导入未提交。请检查网络后重试。');
+      return null;
+    }
+  }
+  const size=data.length;
+  const next=mergeRecords(data,records,options);
+  return await persist(next)?next.length-size:null;
 }
 window.addEventListener('focus',()=>refreshArchive());
 document.addEventListener('visibilitychange',()=>refreshArchive());
