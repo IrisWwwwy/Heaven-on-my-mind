@@ -167,8 +167,7 @@ header{max-width:none;min-height:79px;padding-block:16px;background:color-mix(in
 <button id="cloud-retry" onclick="location.reload()" hidden>重新连接</button>
 <button id="cloud-exit" onclick="logoutArchive()" hidden>退出登录</button>
 <noscript>请开启 JavaScript 后重新打开此页。</noscript>
-</section><header><button class="brand" onclick="go('library')">Heaven on my mind</button><nav class="nav"><button data-page="library" onclick="go('library')">馆藏</button><button data-page="calendar" onclick="go('calendar')">日历</button><button data-page="report" onclick="go('report')">年度报告</button><button class="primary" onclick="formPage()">＋ 记录</button><select id="theme-picker" class="theme-picker" aria-label="页面主题" onchange="changeTheme(this.value)"><option value="orchard">果园</option><option value="coffee">咖啡馆</option></select></nav></header><main class="wrap" id="app"></main><button class="mobileadd primary" id="mobileadd" onclick="formPage()">＋ 记录</button><div id="toast" class="toast hide" role="status"></div><input type="file" id="backup" accept="application/json,.json" hidden onchange="restore(event)"><input type="file" id="excel-import" accept=".xlsx" hidden onchange="importWorkbook(event)"><script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script>
+</section><header><button class="brand" onclick="go('library')">Heaven on my mind</button><nav class="nav"><button data-page="library" onclick="go('library')">馆藏</button><button data-page="calendar" onclick="go('calendar')">日历</button><button data-page="report" onclick="go('report')">年度报告</button><button class="primary" onclick="formPage()">＋ 记录</button><select id="theme-picker" class="theme-picker" aria-label="页面主题" onchange="changeTheme(this.value)"><option value="orchard">果园</option><option value="coffee">咖啡馆</option></select></nav></header><main class="wrap" id="app"></main><button class="mobileadd primary" id="mobileadd" onclick="formPage()">＋ 记录</button><div id="toast" class="toast hide" role="status"></div><input type="file" id="backup" accept="application/json,.json" hidden onchange="restore(event)"><input type="file" id="excel-import" accept=".xlsx" hidden onchange="importWorkbook(event)"><script>
 "use strict";
 const THEMES=["orchard","coffee"];
 const excelReader=(()=>{const maxBytes = 64 * 1024 * 1024;
@@ -714,11 +713,76 @@ async function deleteRecord(){
   }
 }
 
-const cloud=window.supabase?.createClient(
-  'https://dpyzrrkaqewfnvdswyfb.supabase.co',
-  'sb_publishable_OH3FpARyA15K4sgrv_D8Gw_ZZ2Atda8',
-  {auth:{storageKey:'homm-cloud-session'}}
-);
+const projectUrl='https://dpyzrrkaqewfnvdswyfb.supabase.co';
+const publicKey='sb_publishable_OH3FpARyA15K4sgrv_D8Gw_ZZ2Atda8';
+const sessionKey='homm-direct-session';
+
+async function cloudRequest(path,{body,token,signal}={}){
+  try{
+    const response=await fetch(projectUrl+path,{
+      method:'POST',
+      headers:{apikey:publicKey,'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},
+      body:JSON.stringify(body??{}),
+      signal:signal??AbortSignal.timeout(15000)
+    });
+    const payload=response.status===204?null:await response.json().catch(()=>null);
+    if(!response.ok)return {error:{code:payload?.error_code??payload?.code,status:response.status}};
+    return {data:payload};
+  }catch{return {error:{code:'network'}};}
+}
+function storeSession(value){
+  if(value)localStorage.setItem(sessionKey,JSON.stringify(value));
+  else localStorage.removeItem(sessionKey);
+}
+function withSessionLock(action){
+  return navigator.locks?navigator.locks.request(sessionKey,action):action();
+}
+function getCloudSession(){
+  return withSessionLock(async()=>{
+    const current=JSON.parse(localStorage.getItem(sessionKey)||'null');
+    if(!current)return {data:{session:null}};
+    if(current.expires_at>Date.now()/1000+60)return {data:{session:current}};
+    const result=await issueSession('refresh_token',{refresh_token:current.refresh_token});
+    if(result.error?.status===400||result.error?.status===401){
+      storeSession(null);
+      return {data:{session:null}};
+    }
+    return result;
+  });
+}
+async function issueSession(grant,credentials){
+  const result=await cloudRequest('/auth/v1/token?grant_type='+grant,{body:credentials});
+  if(result.error)return result;
+  const value=result.data;
+  if(!value?.access_token||!value.refresh_token)return {error:{code:'invalid_response'}};
+  value.expires_at=value.expires_at??Date.now()/1000+value.expires_in;
+  storeSession(value);
+  return {data:{session:value}};
+}
+const cloud={
+  auth:{
+    getSession:getCloudSession,
+    signInWithPassword:credentials=>withSessionLock(()=>issueSession('password',credentials)),
+    async signOut(){
+      const {data:auth,error}=await getCloudSession();
+      if(error)return {error};
+      return withSessionLock(async()=>{
+        if(auth.session){
+          const {error}=await cloudRequest('/auth/v1/logout?scope=local',{token:auth.session.access_token});
+          if(error&&![401,403,404].includes(error.status))return {error};
+        }
+        storeSession(null);
+        return {};
+      });
+    }
+  },
+  async rpc(name,body,signal){
+    const {data:auth,error}=await getCloudSession();
+    if(error)return {error};
+    if(!auth.session)return {error:{code:'session_expired'}};
+    return cloudRequest('/rest/v1/rpc/'+name,{body,token:auth.session.access_token,signal});
+  }
+};
 let session=null,revision=0,busy=false,ready=false;
 let activeRefresh=null;
 const gate=$('#cloud-gate');
@@ -738,7 +802,7 @@ async function readArchive(){
   const timeout=setTimeout(()=>controller.abort(),15000);
   let response;
   try{
-    response=await cloud.rpc('homm_read').abortSignal(controller.signal);
+    response=await cloud.rpc('homm_read',undefined,controller.signal);
   }finally{clearTimeout(timeout);}
   const {data:snapshot,error}=response;
   if(error)throw error;
@@ -753,10 +817,6 @@ async function connectArchive(){
   busy=true;
   showGate('正在读取云端档案…','loading');
   try{
-    if(!cloud){
-      showGate('登录组件未能加载。请检查当前网络能否访问 cdn.jsdelivr.net，再重试。','retry');
-      return;
-    }
     const {data:auth,error}=await cloud.auth.getSession();
     if(error)throw error;
     session=auth.session;
@@ -776,7 +836,7 @@ async function connectArchive(){
 }
 cloudForm.addEventListener('submit',async event=>{
   event.preventDefault();
-  if(busy||!cloud)return;
+  if(busy)return;
   busy=true;
   const button=cloudForm.querySelector('button');
   button.disabled=true;
@@ -792,7 +852,9 @@ cloudForm.addEventListener('submit',async event=>{
   }catch(error){
     cloudMessage.textContent=error.code==='invalid_credentials'
       ? '邮箱或密码不正确，请检查后重试。'
-      : '登录失败，请检查账号是否已确认以及网络是否可用。';
+      : error.code==='network'
+        ? '无法连接 Supabase 登录服务，请检查当前网络后重试。'
+        : '登录失败，请检查账号是否已确认后重试。';
     return;
   }finally{
     busy=false;
@@ -801,22 +863,25 @@ cloudForm.addEventListener('submit',async event=>{
   await connectArchive();
 });
 async function logoutArchive(){
-  if(busy||!cloud)return;
+  if(busy)return;
   busy=true;
   try{
     const {error}=await cloud.auth.signOut({scope:'local'});
     if(error)throw error;
-    session=null;
-    ready=false;
-    revision=0;
-    data=[];
-    draft=null;
-    wishSelected.clear();
-    page='library';
-    app.replaceChildren();
-    showGate('已退出登录。','login');
+    resetArchive('已退出登录。');
   }catch{toast('退出失败，请重试。');}
   finally{busy=false;}
+}
+function resetArchive(message='登录已过期，请重新登录。'){
+  session=null;
+  ready=false;
+  revision=0;
+  data=[];
+  draft=null;
+  wishSelected.clear();
+  page='library';
+  app.replaceChildren();
+  showGate(message,'login');
 }
 function refreshArchive(manual=false){
   if(activeRefresh)return activeRefresh;
@@ -830,7 +895,8 @@ async function runRefresh(manual){
     await readArchive();
     if(manual)toast('已同步最新档案');
     return true;
-  }catch{
+  }catch(error){
+    if(error.code==='session_expired'){resetArchive();return false;}
     toast('暂时无法同步，当前显示上次读取的档案。');
     return false;
   }finally{
@@ -871,7 +937,9 @@ async function persist(next){
     data=next;
     return true;
   }catch(error){
-    if(error.code==='PT409'){
+    if(error.code==='session_expired'){
+      toast('登录已过期。请先复制未保存的输入，再刷新网页并重新登录。');
+    }else if(error.code==='PT409'){
       if(page==='form'){
         alert('另一台设备已更新档案。本页输入仍在，请先复制需要保留的文字，再取消编辑、同步最新档案并重新编辑。');
       }else{
